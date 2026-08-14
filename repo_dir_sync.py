@@ -1,11 +1,21 @@
 # -*- coding: utf-8 -*-
+"""
+repo-dir-sync: synchronises a library directory between a central library repository and
+other repositories that embed a copy of it.
+
+Version: 1.0.0
+
+NOTE: Since copies of this file are distributed across library repositories, the version
+number above must be incremented with every modification of this file, such that copies
+can be compared and the most recent one can be identified.
+"""
 import glob
 import os
 import shutil
 from subprocess import Popen, PIPE
 import re
 import sys
-from typing import List
+from typing import List, Sequence
 import platform
 
 
@@ -59,25 +69,20 @@ def gitCommitWithMessageFromFile(commitMsgFilename):
 
 
 COMMIT_MSG_FILENAME = "commitmsg.txt"
-LIB_DIRECTORY = "src/interprompt"
-IGNORED_DIRECTORIES = []
-"""existing files in ignored directories will be restored via 'git checkout' on pull/push, but new files will be added"""
-FULLY_IGNORED_VERSIONED_DIRECTORIES = []
-"""fully in ignored versioned directories will be restored to original state after push/pull via git checkout"""
-FULLY_IGNORED_UNVERSIONED_DIRECTORIES = []
-"""fully in ignored unversioned directories will be backed up and restored to original state after push/pull"""
-IGNORED_FILE_GLOB_PATTERNS = []
-"""files matching ignored glob patterns will be restored via 'git checkout' on pull/push"""
-LIB_NAME = "multilspy"
 
 
 class OtherRepo:
     SYNC_COMMIT_ID_FILE_LIB_REPO = ".syncCommitId.remote"
     SYNC_COMMIT_ID_FILE_THIS_REPO = ".syncCommitId.this"
-    SYNC_COMMIT_MESSAGE = f"Updated {LIB_NAME} sync commit identifiers"
     SYNC_BACKUP_DIR = ".syncBackup"
     
     def __init__(self, name, branch, path_to_lib):
+        """
+        :param name: a name identifying this repo (used as the command-line argument and in commit messages)
+        :param branch: the branch in the lib repo which is dedicated to the synchronisation with this repo
+        :param path_to_lib: the path to the library directory within this repo; the directory's name and its
+            nesting within the repo need not match the lib repo's `lib_directory`
+        """
         self.pathToLibInThisRepo = os.path.abspath(path_to_lib)
         if not os.path.exists(self.pathToLibInThisRepo):
             raise ValueError(f"Repository directory '{self.pathToLibInThisRepo}' does not exist")
@@ -111,7 +116,8 @@ class OtherRepo:
         with open(syncIdFile, "r") as f:
             syncId = f.read().strip()
         lg = gitLog(libRepo.libPath, '--name-only HEAD "^%s" .'  % syncId)
-        lg = re.sub(r"Sync (\w+)\n\s*\n", r"Sync\n\n", lg, flags=re.MULTILINE)
+        if libRepo.removeRepoNameFromSyncCommitMessageOnPush:
+            lg = re.sub(r"Sync (\w+)\n\s*\n", r"Sync\n\n", lg, flags=re.MULTILINE)
         indent = "  "
         lg = indent + lg.replace("\n", "\n" + indent)
         return "\n\n" + lg
@@ -135,7 +141,7 @@ class OtherRepo:
         remoteCommitExists = execute("git rev-list HEAD..%s" % remoteCommitId, exceptionOnError=False)
         if not remoteCommitExists:
             if not self._userInputYesNo(f"\nWARNING: The referenced remote commit {remoteCommitId} does not exist "
-                                        f"in your {LIB_NAME} branch '{self.branch}'!\nSomeone else may have "
+                                        f"in your {libRepo.libName} branch '{self.branch}'!\nSomeone else may have "
                                         f"pulled/pushed in the meantime.\nIt is recommended that you do not continue. "
                                         f"Continue?"):
                 return
@@ -166,23 +172,23 @@ class OtherRepo:
             return
 
         # prepare restoration of ignored files
-        self.prepare_restoration_of_ignored_files(libRepo.rootPath)
+        self.prepare_restoration_of_ignored_files(libRepo, libRepo.libPath)
 
         # remove library tree in lib repo
-        shutil.rmtree(LIB_DIRECTORY)
+        shutil.rmtree(libRepo.libDirectory)
 
         # copy tree from this repo to lib repo (but drop the sync commit id files)
-        shutil.copytree(self.pathToLibInThisRepo, LIB_DIRECTORY)
+        shutil.copytree(self.pathToLibInThisRepo, libRepo.libDirectory)
         for fn in (self.SYNC_COMMIT_ID_FILE_LIB_REPO, self.SYNC_COMMIT_ID_FILE_THIS_REPO):
-            p = os.path.join(LIB_DIRECTORY, fn)
+            p = os.path.join(libRepo.libDirectory, fn)
             if os.path.exists(p):
                 os.unlink(p)
 
         # restore ignored directories/files
-        self.restore_ignored_files(libRepo.rootPath)
+        self.restore_ignored_files(libRepo, libRepo.libPath)
 
         # make commit in lib repo
-        os.system("git add %s" % LIB_DIRECTORY)
+        os.system("git add %s" % libRepo.libDirectory)
         gitCommitWithMessageFromFile(COMMIT_MSG_FILENAME)
         newSyncCommitIdLibRepo = call("git rev-parse HEAD").strip()
 
@@ -194,7 +200,7 @@ class OtherRepo:
         with open(self.SYNC_COMMIT_ID_FILE_THIS_REPO, "w") as f:
             f.write(newSyncCommitIdThisRepo)
         execute('git add %s %s' % (self.SYNC_COMMIT_ID_FILE_LIB_REPO, self.SYNC_COMMIT_ID_FILE_THIS_REPO))
-        execute(f'git commit -m "{self.SYNC_COMMIT_MESSAGE} (pull)"')
+        execute(f'git commit -m "{libRepo.syncCommitMessage} (pull)"')
 
         print(f"\n\nIf everything was successful, you should now push your changes to branch "
               f"'{self.branch}'\nand get your branch merged into develop (issuing a pull request where appropriate)")
@@ -230,8 +236,7 @@ class OtherRepo:
             libLogSinceLastSync = ""
 
         # prepare restoration of ignored files in target repo
-        base_dir_this_repo = os.path.join(self.pathToLibInThisRepo, "..")
-        self.prepare_restoration_of_ignored_files(base_dir_this_repo)
+        self.prepare_restoration_of_ignored_files(libRepo, self.pathToLibInThisRepo)
 
         # remove the target repo tree and update it with the tree from the source repo
         shutil.rmtree(self.pathToLibInThisRepo)
@@ -241,7 +246,7 @@ class OtherRepo:
         commitId = call("git rev-parse HEAD").strip()
 
         # restore ignored directories and files
-        self.restore_ignored_files(base_dir_this_repo)
+        self.restore_ignored_files(libRepo, self.pathToLibInThisRepo)
 
         # go to the target repo
         os.chdir(self.pathToLibInThisRepo)
@@ -251,79 +256,114 @@ class OtherRepo:
         with open(self.SYNC_COMMIT_ID_FILE_LIB_REPO, "w") as f:
             f.write(commitId)
         execute("git add %s" % self.SYNC_COMMIT_ID_FILE_LIB_REPO)
-        gitCommit(f"{LIB_NAME} {commitId}" + libLogSinceLastSync)
+        gitCommit(f"{libRepo.libName} {commitId}" + libLogSinceLastSync)
         commitId = call("git rev-parse HEAD").strip()
 
         # update information on the commit id we just added
         with open(self.SYNC_COMMIT_ID_FILE_THIS_REPO, "w") as f:
             f.write(commitId)
         execute("git add %s" % self.SYNC_COMMIT_ID_FILE_THIS_REPO)
-        execute(f'git commit -m "{self.SYNC_COMMIT_MESSAGE} (push)"')
+        execute(f'git commit -m "{libRepo.syncCommitMessage} (push)"')
 
         os.chdir(libRepo.rootPath)
         
         print(f"\n\nIf everything was successful, you should now update the remote branch:\ngit push")
 
-    @classmethod
-    def prepare_restoration_of_ignored_files(cls, base_dir: str):
+    def prepare_restoration_of_ignored_files(self, libRepo: "LibRepo", lib_dir_path: str):
         """
-        :param base_dir: the directory containing the lib directory, to which ignored paths are relative
+        :param lib_dir_path: the path to the library directory instance whose ignored contents are to be backed up;
+            the backup is stored in the directory containing it (as it would otherwise be lost when the library
+            directory is replaced during the sync)
         """
         cwd = os.getcwd()
-        os.chdir(base_dir)
+        lib_dir_path = os.path.abspath(lib_dir_path)
+        backup_dir = os.path.join(os.path.dirname(lib_dir_path), self.SYNC_BACKUP_DIR)
 
         # ensure backup dir exists and is empty
-        if os.path.exists(cls.SYNC_BACKUP_DIR):
-            shutil.rmtree(cls.SYNC_BACKUP_DIR)
-        os.mkdir(cls.SYNC_BACKUP_DIR)
+        if os.path.exists(backup_dir):
+            shutil.rmtree(backup_dir)
+        os.mkdir(backup_dir)
 
-        # backup ignored, unversioned directories
-        for d in FULLY_IGNORED_UNVERSIONED_DIRECTORIES:
+        # backup ignored, unversioned directories (paths relative to the library directory)
+        os.chdir(lib_dir_path)
+        for d in libRepo.fullyIgnoredUnversionedDirectories:
             if os.path.exists(d):
-                shutil.copytree(d, os.path.join(cls.SYNC_BACKUP_DIR, d))
+                shutil.copytree(d, os.path.join(backup_dir, d))
 
         os.chdir(cwd)
 
-    @classmethod
-    def restore_ignored_files(cls, base_dir: str):
+    def restore_ignored_files(self, libRepo: "LibRepo", lib_dir_path: str):
         """
-        :param base_dir: the directory containing the lib directory, to which ignored paths are relative
+        :param lib_dir_path: the path to the library directory instance in which ignored contents are to be
+            restored; the backup is read from the directory containing it
         """
         cwd = os.getcwd()
-        os.chdir(base_dir)
+        lib_dir_path = os.path.abspath(lib_dir_path)
+        backup_dir = os.path.join(os.path.dirname(lib_dir_path), self.SYNC_BACKUP_DIR)
+        os.chdir(lib_dir_path)
 
         # remove fully ignored directories that were overwritten by the sync
-        for d in FULLY_IGNORED_VERSIONED_DIRECTORIES + FULLY_IGNORED_UNVERSIONED_DIRECTORIES:
+        for d in libRepo.fullyIgnoredVersionedDirectories + libRepo.fullyIgnoredUnversionedDirectories:
             if os.path.exists(d):
                 print("Removing overwritten content: %s" % d)
                 shutil.rmtree(d)
 
         # restore directories and files that can be restored via git
-        for d in IGNORED_DIRECTORIES + FULLY_IGNORED_VERSIONED_DIRECTORIES:
+        for d in libRepo.ignoredDirectories + libRepo.fullyIgnoredVersionedDirectories:
             restoration_cmd = "git checkout %s" % d
             print("Restoring: %s" % restoration_cmd)
             os.system(restoration_cmd)
-        for pattern in IGNORED_FILE_GLOB_PATTERNS:
+        for pattern in libRepo.ignoredFileGlobPatterns:
             for path in glob.glob(pattern, recursive=True):
                 print("Restoring via git: %s" % path)
                 os.system("git checkout %s" % path)
 
         # restore directories that were backed up
-        for d in FULLY_IGNORED_UNVERSIONED_DIRECTORIES:
-            if os.path.exists(os.path.join(cls.SYNC_BACKUP_DIR, d)):
+        for d in libRepo.fullyIgnoredUnversionedDirectories:
+            if os.path.exists(os.path.join(backup_dir, d)):
                 print("Restoring from backup: %s" % d)
-                shutil.copytree(os.path.join(cls.SYNC_BACKUP_DIR, d), d)
+                shutil.copytree(os.path.join(backup_dir, d), d)
 
         # remove backup dir
-        shutil.rmtree(cls.SYNC_BACKUP_DIR)
+        shutil.rmtree(backup_dir)
 
         os.chdir(cwd)
 
 
 class LibRepo:
-    def __init__(self):
+    def __init__(self, lib_directory: str, lib_name: str,
+            ignored_directories: Sequence[str] = (),
+            fully_ignored_versioned_directories: Sequence[str] = (),
+            fully_ignored_unversioned_directories: Sequence[str] = (),
+            ignored_file_glob_patterns: Sequence[str] = (),
+            remove_repo_name_from_sync_commit_message_on_push: bool = False):
+        """
+        All ignored directories/patterns below are applied both in the lib repo and in the other repos.
+        They are to be specified relative to the library directory itself, e.g. "config" or "config/secrets".
+
+        :param lib_directory: the path to the library directory, relative to the lib repo's root
+        :param lib_name: the name of the library (used in sync commit messages)
+        :param ignored_directories: directories in which existing files will be restored via 'git checkout'
+            on pull/push, but new files will be added
+        :param fully_ignored_versioned_directories: directories which will be fully restored to their original
+            state after push/pull via git checkout
+        :param fully_ignored_unversioned_directories: directories which will be backed up and restored to their
+            original state after push/pull
+        :param ignored_file_glob_patterns: files matching these glob patterns (relative to the library directory;
+            `**` is supported) will be restored via 'git checkout' on pull/push
+        :param remove_repo_name_from_sync_commit_message_on_push: whether to remove the name of the source
+            repository from sync commit messages when pushing
+        """
+        self.libDirectory = lib_directory
+        self.libName = lib_name
+        self.ignoredDirectories = list(ignored_directories)
+        self.fullyIgnoredVersionedDirectories = list(fully_ignored_versioned_directories)
+        self.fullyIgnoredUnversionedDirectories = list(fully_ignored_unversioned_directories)
+        self.ignoredFileGlobPatterns = list(ignored_file_glob_patterns)
+        self.removeRepoNameFromSyncCommitMessageOnPush = remove_repo_name_from_sync_commit_message_on_push
+        self.syncCommitMessage = f"Updated {lib_name} sync commit identifiers"
         self.rootPath = os.path.abspath(os.path.dirname(os.path.realpath(__file__)))
-        self.libPath = os.path.join(self.rootPath, LIB_DIRECTORY)
+        self.libPath = os.path.join(self.rootPath, lib_directory)
         self.otherRepos: List[OtherRepo] = []
 
     def add(self, repo: OtherRepo):
